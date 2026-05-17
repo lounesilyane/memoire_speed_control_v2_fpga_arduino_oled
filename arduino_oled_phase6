@@ -1,0 +1,204 @@
+// ============================================================
+// FPGA PID → OLED via Arduino UNO
+// ============================================================
+// Rôle : reçoit la vitesse mesurée depuis le FPGA (Tang Nano 4K)
+//        via UART (9600 bauds, 8N1) et l'affiche sur un OLED
+//        SSD1306 128×64 avec U8G2.
+//
+// Protocole FPGA→Arduino (paquet 4 octets toutes les 500 ms) :
+//   [0xAA] [speed_H] [speed_L] [0x55]
+//   speed = int16 signé, unité = ticks encodeur / 10 ms
+//
+// Câblage :
+//   FPGA pin 34 (uart_tx, 1.8 V) → Level Shifter 1.8V→5V → Arduino pin 2 (RX)
+//   OLED SDA → Arduino A4
+//   OLED SCL → Arduino A5
+//   OLED VCC → 3.3 V ou 5 V
+//   OLED GND → GND
+//
+// Dépendances : U8g2lib (gestionnaire de bibliothèques Arduino)
+// ============================================================
+
+#include <SoftwareSerial.h>
+#include <U8g2lib.h>
+#include <Wire.h>
+
+// ============================================================
+// CONFIGURATION MATERIELLE
+// ============================================================
+
+// SoftwareSerial : RX = pin 2 (depuis FPGA), TX = pin 3 (non utilisé)
+// Attention : niveau logique FPGA = 1.8 V → level shifter obligatoire
+SoftwareSerial fpgaSerial(2, 3);
+
+// OLED SSD1306 128×64, mode full-buffer (F), I2C matériel
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+
+// ============================================================
+// CONSTANTES PID (identiques au FPGA — ne pas modifier)
+// ============================================================
+const int CONSIGNE = 20;   // ticks/10 ms
+const int KP       = 4;
+const int KI       = 0;
+const int KD       = 0;
+
+// ============================================================
+// VARIABLES GLOBALES
+// ============================================================
+int16_t  vitesse      = 0;
+bool     newData      = false;
+bool     dataValid    = false;
+uint32_t lastRxTime   = 0;
+const uint32_t TIMEOUT_MS = 2000;  // délai avant affichage "---"
+
+// ============================================================
+// FONCTION : parseUART
+// Lit les octets disponibles sur fpgaSerial et reconstruit
+// le paquet [0xAA][H][L][0x55].
+// Machine d'état : synchronisation sur 0xAA, puis 3 octets.
+// Si l'octet 3 != 0x55 → trame invalide, on recommence.
+// ============================================================
+void parseUART() {
+    static uint8_t rxBuf[4];
+    static uint8_t rxIdx = 0;
+
+    while (fpgaSerial.available()) {
+        uint8_t b = (uint8_t)fpgaSerial.read();
+
+        if (rxIdx == 0) {
+            // Attente de l'octet de synchro
+            if (b == 0xAA) {
+                rxBuf[0] = b;
+                rxIdx = 1;
+            }
+            // Si b != 0xAA : on ignore et on reste en attente
+        } else {
+            rxBuf[rxIdx++] = b;
+            if (rxIdx == 4) {
+                rxIdx = 0;
+                if (rxBuf[3] == 0x55) {
+                    // Paquet valide : reconstruction int16 signé
+                    vitesse     = (int16_t)(((uint16_t)rxBuf[1] << 8) | (uint16_t)rxBuf[2]);
+                    newData     = true;
+                    dataValid   = true;
+                    lastRxTime  = millis();
+                }
+                // Si 0x55 manquant : on rejette et on attend le prochain 0xAA
+            }
+        }
+    }
+}
+
+// ============================================================
+// FONCTION : displayUpdate
+// Rafraîchit l'écran OLED avec les dernières données.
+// Layout 128×64 :
+//   Ligne  1  ( y=11) : Titre "FPGA PID CTRL"
+//   Sépar.    ( y=14) : trait horizontal
+//   Ligne  2  ( y=25) : "SP:XX   KP:X"
+//   Ligne  3  ( y=36) : "KI:X    KD:X"
+//   Sépar.    ( y=40) : trait horizontal
+//   Ligne  4  ( y=52) : "Vitesse mesuree:"
+//   Ligne  5  ( y=63) : valeur numérique (grande police)
+// ============================================================
+void displayUpdate() {
+    char buf[32];
+    int16_t sw;
+
+    u8g2.clearBuffer();
+
+    // --- TITRE ---
+    u8g2.setFont(u8g2_font_7x13B_tr);
+    u8g2.drawStr(5, 11, "FPGA PID CTRL");
+    u8g2.drawHLine(0, 14, 128);
+
+    // --- PARAMETRES PID ---
+    u8g2.setFont(u8g2_font_6x10_tr);
+
+    snprintf(buf, sizeof(buf), "SP:%d      KP:%d", CONSIGNE, KP);
+    u8g2.drawStr(4, 25, buf);
+
+    snprintf(buf, sizeof(buf), "KI:%d      KD:%d", KI, KD);
+    u8g2.drawStr(4, 36, buf);
+
+    u8g2.drawHLine(0, 40, 128);
+
+    // --- LABEL VITESSE ---
+    u8g2.drawStr(4, 52, "Vitesse mesuree:");
+
+    // --- VALEUR VITESSE (grande police, centree) ---
+    u8g2.setFont(u8g2_font_ncenB14_tr);
+
+    bool signalPresent = dataValid && ((millis() - lastRxTime) < TIMEOUT_MS);
+
+    if (signalPresent) {
+        snprintf(buf, sizeof(buf), "%d t/10ms", (int)vitesse);
+    } else {
+        snprintf(buf, sizeof(buf), "---");
+    }
+
+    sw = (int16_t)u8g2.getStrWidth(buf);
+    int16_t x = (128 - sw) / 2;
+    if (x < 0) x = 0;
+    u8g2.drawStr(x, 63, buf);
+
+    u8g2.sendBuffer();
+}
+
+// ============================================================
+// FONCTION : displaySplash
+// Ecran de démarrage affiché une seule fois.
+// ============================================================
+void displaySplash() {
+    u8g2.clearBuffer();
+
+    u8g2.setFont(u8g2_font_7x13B_tr);
+    u8g2.drawStr(10, 18, "FPGA PID CTRL");
+
+    u8g2.setFont(u8g2_font_6x10_tr);
+    u8g2.drawStr(12, 34, "Tang Nano 4K");
+    u8g2.drawStr(5,  48, "En attente FPGA...");
+
+    u8g2.drawFrame(0, 0, 128, 64);
+
+    u8g2.sendBuffer();
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+void setup() {
+    // I2C à 400 kHz pour accélérer les mises à jour OLED
+    Wire.begin();
+    Wire.setClock(400000UL);
+
+    // OLED
+    u8g2.begin();
+    displaySplash();
+
+    // UART depuis FPGA
+    fpgaSerial.begin(9600);
+
+    lastRxTime = millis();
+}
+
+// ============================================================
+// LOOP
+// ============================================================
+void loop() {
+    // 1. Lecture UART (non bloquant)
+    parseUART();
+
+    // 2. Mise à jour OLED si nouveau paquet reçu
+    if (newData) {
+        displayUpdate();
+        newData = false;
+    }
+
+    // 3. Passage en mode "pas de signal" après timeout
+    //    (dataValid passe à false → displayUpdate affiche "---")
+    if (dataValid && ((millis() - lastRxTime) >= TIMEOUT_MS)) {
+        dataValid = false;
+        displayUpdate();
+    }
+}
