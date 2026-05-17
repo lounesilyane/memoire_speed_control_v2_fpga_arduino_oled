@@ -1,0 +1,1 @@
+phase 6 :elle consiste à afficher les parametres du controleur PID sur oled via arduino ,en partant de l'fpga tang nano 4K.le test n'est pas encore realis à cause du manque materiel (BSS138 bidirectionnel (type SparkFun) ou TXS0108).les codes sont sans aucun bug et ils sont sur la phase 6 du projet sous format zip.
