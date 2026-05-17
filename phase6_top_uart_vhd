@@ -1,0 +1,559 @@
+library IEEE;
+use IEEE.STD_LOGIC_1164.ALL;
+use IEEE.NUMERIC_STD.ALL;
+
+-- ============================================================
+-- ENTITE : phase4_top
+-- Rôle    : Régulateur PID numérique avec anti-windup pour
+--           asservissement de vitesse moteur DC via FPGA
+--           et driver L298N.
+--
+-- AJOUT PHASE 5 : Liaison UART vers Arduino UNO pour affichage
+--   OLED. Le FPGA émet un paquet toutes les 500 ms :
+--   [0xAA][speed_H][speed_L][0x55]  (9600 bauds, 8N1)
+-- ============================================================
+entity phase4_top is
+    port (
+        clk       : in  STD_LOGIC;     -- Horloge système 27 MHz
+        reset_n   : in  STD_LOGIC;     -- Reset asynchrone actif bas
+        btn_up    : in  STD_LOGIC;     -- Non utilisé en mode PID auto
+        btn_down  : in  STD_LOGIC;     -- Non utilisé en mode PID auto
+        btn_dir   : in  STD_LOGIC;     -- Non utilisé en mode PID auto
+        pwm_out   : out STD_LOGIC;     -- Vers ENA du L298N
+        in1_out   : out STD_LOGIC;     -- Vers IN1 du L298N
+        in2_out   : out STD_LOGIC;     -- Vers IN2 du L298N
+        enc_a     : in  STD_LOGIC;     -- Encodeur voie A (pin 39)
+        enc_b     : in  STD_LOGIC;     -- Encodeur voie B (pin 40)
+        -- ---- AJOUT UART ----
+        uart_tx   : out STD_LOGIC      -- Vers Arduino UNO pin 2 (pin 34)
+    );
+end phase4_top;
+
+architecture rtl of phase4_top is
+
+    -- =========================================================
+    -- PARAMETRES SYSTEME
+    -- =========================================================
+    constant CLOCK_FREQ       : integer := 27_000_000;
+    constant PWM_FREQ         : integer := 10_000;
+    constant PERIOD_TICKS     : integer := CLOCK_FREQ / PWM_FREQ;  -- 2700
+    constant PERIOD_WIDTH     : integer := 12;
+    constant DEAD_TIME_CYCLES : integer := 100;
+    constant TICK_10MS_MAX    : integer := 270_000;
+    constant TICK_CNT_WIDTH   : integer := 19;
+
+    -- =========================================================
+    -- PARAMETRES PID
+    -- =========================================================
+    constant KP               : integer := 4;
+    constant KI               : integer := 0;
+    constant KD               : integer := 0;
+    constant CONSIGNE         : integer := 20;
+    constant DUTY_OFFSET      : integer := 53;
+    constant DUTY_MIN         : integer := 53;
+    constant DUTY_MAX         : integer := 252;
+
+    -- =========================================================
+    -- PARAMETRES ENCODEUR
+    -- =========================================================
+    constant FILTER_MAX       : integer := 150;
+
+    -- =========================================================
+    -- PARAMETRES UART TX  (AJOUT)
+    -- 27 000 000 / 9600 = 2812 cycles/baud  (erreur < 0,02 %)
+    -- =========================================================
+    constant BAUD_DIV         : integer := 2812;   -- ticks par bit
+    constant BAUD_WIDTH       : integer := 12;     -- 2^12 = 4096 > 2812
+    constant TX_PERIOD        : integer := 50;     -- 50 × 10 ms = 500 ms
+
+    -- =========================================================
+    -- SIGNAUX PWM + DIRECTION
+    -- =========================================================
+    signal counter            : unsigned(PERIOD_WIDTH-1 downto 0);
+    signal duty_threshold     : integer range 0 to PERIOD_TICKS;
+    signal pwm_internal       : STD_LOGIC;
+    signal direction_reg      : STD_LOGIC;
+    signal direction_target   : STD_LOGIC;
+    signal dead_time_cnt      : unsigned(7 downto 0);
+    signal dead_time_active   : STD_LOGIC;
+    signal duty_cycle         : unsigned(7 downto 0);
+
+    -- =========================================================
+    -- SIGNAUX TICK 10 MS
+    -- =========================================================
+    signal tick_counter       : unsigned(TICK_CNT_WIDTH-1 downto 0);
+    signal tick_pulse         : STD_LOGIC;
+
+    -- =========================================================
+    -- SIGNAUX BOUTONS
+    -- =========================================================
+    signal btn_up_meta        : STD_LOGIC_VECTOR(1 downto 0);
+    signal btn_down_meta      : STD_LOGIC_VECTOR(1 downto 0);
+    signal btn_dir_meta       : STD_LOGIC_VECTOR(1 downto 0);
+    signal btn_up_sample      : STD_LOGIC;
+    signal btn_down_sample    : STD_LOGIC;
+    signal btn_dir_sample     : STD_LOGIC;
+    signal btn_up_prev        : STD_LOGIC;
+    signal btn_down_prev      : STD_LOGIC;
+    signal btn_dir_prev       : STD_LOGIC;
+    signal btn_up_rise        : STD_LOGIC;
+    signal btn_down_rise      : STD_LOGIC;
+    signal btn_dir_rise       : STD_LOGIC;
+
+    -- =========================================================
+    -- SIGNAUX ENCODEUR
+    -- =========================================================
+    signal enc_a_sync         : STD_LOGIC_VECTOR(1 downto 0);
+    signal enc_b_sync         : STD_LOGIC_VECTOR(1 downto 0);
+    signal enc_a_filt         : unsigned(7 downto 0);
+    signal enc_b_filt         : unsigned(7 downto 0);
+    signal enc_a_stable       : STD_LOGIC;
+    signal enc_b_stable       : STD_LOGIC;
+    signal enc_a_stable_d     : STD_LOGIC;
+    signal enc_b_stable_d     : STD_LOGIC;
+    signal quad_count         : signed(15 downto 0);
+    signal speed_reg          : signed(15 downto 0);
+
+    -- =========================================================
+    -- SIGNAUX PID
+    -- =========================================================
+    signal terme_i            : signed(15 downto 0);
+    signal erreur_prev        : signed(15 downto 0);
+
+    -- =========================================================
+    -- SIGNAUX UART TX  (AJOUT)
+    -- =========================================================
+
+    -- Transmetteur UART au niveau octet
+    signal uart_tx_s          : STD_LOGIC;                        -- sortie série
+    signal uart_baud_cnt      : unsigned(BAUD_WIDTH-1 downto 0);  -- compteur baud
+    signal uart_shift         : STD_LOGIC_VECTOR(9 downto 0);     -- registre à déc.
+    signal uart_bit_cnt       : unsigned(3 downto 0);             -- 0..9
+    signal uart_busy          : STD_LOGIC;                        -- '1' si en cours
+    signal uart_load          : STD_LOGIC;                        -- impulsion de chargement
+    signal uart_din           : STD_LOGIC_VECTOR(7 downto 0);     -- octet à émettre
+
+    -- Séquenceur de paquet (FSM 5 états)
+    type pkt_state_t is (PKT_IDLE, PKT_B0, PKT_B1, PKT_B2, PKT_B3);
+    signal pkt_state          : pkt_state_t;
+    signal pkt_tick_cnt       : unsigned(5 downto 0);             -- compteur 0..49
+    signal speed_snap         : signed(15 downto 0);              -- vitesse latched
+
+begin
+
+    -- =========================================================
+    -- CALCUL DU SEUIL DE COMPARAISON PWM
+    -- =========================================================
+    duty_threshold <= (to_integer(duty_cycle) * PERIOD_TICKS) / 256;
+
+    -- =========================================================
+    -- 1. GENERATEUR PWM 10 kHz
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            counter      <= (others => '0');
+            pwm_internal <= '0';
+        elsif rising_edge(clk) then
+            if counter >= to_unsigned(PERIOD_TICKS - 1, PERIOD_WIDTH) then
+                counter <= (others => '0');
+            else
+                counter <= counter + 1;
+            end if;
+            if to_integer(counter) < duty_threshold then
+                pwm_internal <= '1';
+            else
+                pwm_internal <= '0';
+            end if;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- 2. GESTION DU DEAD-TIME ET DE LA DIRECTION
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            direction_reg    <= '0';
+            dead_time_cnt    <= (others => '0');
+            dead_time_active <= '0';
+        elsif rising_edge(clk) then
+            if dead_time_active = '0' then
+                if direction_target /= direction_reg then
+                    dead_time_active <= '1';
+                    dead_time_cnt <= to_unsigned(DEAD_TIME_CYCLES, dead_time_cnt'length);
+                end if;
+            else
+                if dead_time_cnt = 0 then
+                    dead_time_active <= '0';
+                    direction_reg <= direction_target;
+                else
+                    dead_time_cnt <= dead_time_cnt - 1;
+                end if;
+            end if;
+        end if;
+    end process;
+
+    pwm_out <= pwm_internal when (dead_time_active = '0') else '0';
+    in1_out <= direction_reg;
+    in2_out <= not direction_reg;
+
+    -- =========================================================
+    -- 3. GENERATEUR DE TICK TOUTES LES 10 ms
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            tick_counter <= (others => '0');
+            tick_pulse   <= '0';
+        elsif rising_edge(clk) then
+            tick_pulse <= '0';
+            if tick_counter >= to_unsigned(TICK_10MS_MAX - 1, TICK_CNT_WIDTH) then
+                tick_counter <= (others => '0');
+                tick_pulse   <= '1';
+            else
+                tick_counter <= tick_counter + 1;
+            end if;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- 4. SYNCHRONISATION DES BOUTONS (ANTI-METASTABILITE)
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            btn_up_meta   <= (others => '0');
+            btn_down_meta <= (others => '0');
+            btn_dir_meta  <= (others => '0');
+        elsif rising_edge(clk) then
+            btn_up_meta   <= btn_up_meta(0)   & btn_up;
+            btn_down_meta <= btn_down_meta(0) & btn_down;
+            btn_dir_meta  <= btn_dir_meta(0)  & btn_dir;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- 5. ECHANTILLONNAGE ET DETECTION DE FRONT (ANTI-REBOND)
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            btn_up_sample   <= '0';
+            btn_down_sample <= '0';
+            btn_dir_sample  <= '0';
+            btn_up_prev     <= '0';
+            btn_down_prev   <= '0';
+            btn_dir_prev    <= '0';
+        elsif rising_edge(clk) then
+            if tick_pulse = '1' then
+                btn_up_sample   <= btn_up_meta(1);
+                btn_down_sample <= btn_down_meta(1);
+                btn_dir_sample  <= btn_dir_meta(1);
+                btn_up_prev   <= btn_up_sample;
+                btn_down_prev <= btn_down_sample;
+                btn_dir_prev  <= btn_dir_sample;
+            end if;
+        end if;
+    end process;
+
+    btn_up_rise   <= '1' when (btn_up_prev   = '0' and btn_up_sample   = '1') else '0';
+    btn_down_rise <= '1' when (btn_down_prev = '0' and btn_down_sample = '1') else '0';
+    btn_dir_rise  <= '1' when (btn_dir_prev  = '0' and btn_dir_sample  = '1') else '0';
+
+    -- =========================================================
+    -- 6. ENCODEUR : DOUBLE SYNCHRONISATION
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            enc_a_sync <= (others => '0');
+            enc_b_sync <= (others => '0');
+        elsif rising_edge(clk) then
+            enc_a_sync <= enc_a_sync(0) & enc_a;
+            enc_b_sync <= enc_b_sync(0) & enc_b;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- 7. ENCODEUR : FILTRE NUMERIQUE ANTI-REBOND
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            enc_a_filt <= (others => '0');
+            enc_b_filt <= (others => '0');
+            enc_a_stable <= '0';
+            enc_b_stable <= '0';
+            enc_a_stable_d <= '0';
+            enc_b_stable_d <= '0';
+        elsif rising_edge(clk) then
+            if enc_a_sync(1) = '1' then
+                if enc_a_filt < FILTER_MAX then
+                    enc_a_filt <= enc_a_filt + 1;
+                end if;
+            else
+                if enc_a_filt > 0 then
+                    enc_a_filt <= enc_a_filt - 1;
+                end if;
+            end if;
+
+            if enc_b_sync(1) = '1' then
+                if enc_b_filt < FILTER_MAX then
+                    enc_b_filt <= enc_b_filt + 1;
+                end if;
+            else
+                if enc_b_filt > 0 then
+                    enc_b_filt <= enc_b_filt - 1;
+                end if;
+            end if;
+
+            if enc_a_filt = FILTER_MAX then
+                enc_a_stable <= '1';
+            elsif enc_a_filt = 0 then
+                enc_a_stable <= '0';
+            end if;
+
+            if enc_b_filt = FILTER_MAX then
+                enc_b_stable <= '1';
+            elsif enc_b_filt = 0 then
+                enc_b_stable <= '0';
+            end if;
+
+            enc_a_stable_d <= enc_a_stable;
+            enc_b_stable_d <= enc_b_stable;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- 8. ENCODEUR : DECODAGE QUADRATURE ET COMPTAGE
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            quad_count <= (others => '0');
+            speed_reg  <= (others => '0');
+        elsif rising_edge(clk) then
+            if enc_a_stable_d = '0' and enc_a_stable = '1' then
+                if enc_b_stable = '0' then
+                    quad_count <= quad_count + 1;
+                else
+                    quad_count <= quad_count - 1;
+                end if;
+            end if;
+
+            if tick_pulse = '1' then
+                speed_reg  <= quad_count;
+                quad_count <= (others => '0');
+            end if;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- 9. REGULATEUR PID NUMERIQUE AVEC ANTI-WINDUP
+    -- =========================================================
+    process(clk, reset_n)
+        variable erreur       : signed(15 downto 0);
+        variable terme_p      : signed(15 downto 0);
+        variable terme_d      : signed(15 downto 0);
+        variable commande     : signed(15 downto 0);
+        variable commande_abs : unsigned(7 downto 0);
+        variable direction_next : STD_LOGIC;
+    begin
+        if reset_n = '0' then
+            terme_i          <= (others => '0');
+            erreur_prev      <= (others => '0');
+            duty_cycle       <= to_unsigned(DUTY_OFFSET, 8);
+            direction_target <= '0';
+        elsif rising_edge(clk) then
+            if tick_pulse = '1' then
+
+                erreur := to_signed(CONSIGNE, 16) - speed_reg;
+                terme_p := resize(erreur * to_signed(KP, 8), 16);
+
+                if (to_integer(duty_cycle) >= DUTY_MAX) and (erreur > 0) then
+                    terme_i <= terme_i;
+                elsif (to_integer(duty_cycle) <= DUTY_MIN) and (erreur < 0) then
+                    terme_i <= terme_i;
+                else
+                    terme_i <= terme_i + resize(erreur * to_signed(KI, 8), 16);
+                    if terme_i > to_signed(1000, 16) then
+                        terme_i <= to_signed(1000, 16);
+                    elsif terme_i < to_signed(-1000, 16) then
+                        terme_i <= to_signed(-1000, 16);
+                    end if;
+                end if;
+
+                if KD > 0 then
+                    terme_d := resize((erreur - erreur_prev) * to_signed(KD, 8), 16);
+                else
+                    terme_d := (others => '0');
+                end if;
+
+                commande := terme_p + terme_i + terme_d;
+                commande := commande + to_signed(DUTY_OFFSET, 16);
+
+                if commande > to_signed(DUTY_MAX, 16) then
+                    commande := to_signed(DUTY_MAX, 16);
+                elsif commande < to_signed(DUTY_MIN, 16) then
+                    commande := to_signed(DUTY_MIN, 16);
+                end if;
+
+                if commande >= 0 then
+                    commande_abs   := unsigned(commande(7 downto 0));
+                    direction_next := '0';
+                else
+                    commande_abs   := unsigned(-commande(7 downto 0));
+                    direction_next := '1';
+                end if;
+
+                duty_cycle       <= commande_abs;
+                direction_target <= direction_next;
+                erreur_prev      <= erreur;
+
+            end if;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- 10. TRANSMETTEUR UART — niveau octet  (AJOUT)
+    --
+    -- Format 8N1, 9600 bauds.
+    -- Registre à décalage 10 bits : [stop=1][d7..d0][start=0]
+    -- Le LSB sort en premier (LSB-first), conforme UART.
+    -- uart_load = '1' pendant 1 cycle déclenche la transmission
+    -- de l'octet présent sur uart_din.
+    -- uart_busy = '1' pendant toute la durée de l'émission.
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            uart_tx_s     <= '1';
+            uart_baud_cnt <= (others => '0');
+            uart_shift    <= (others => '1');
+            uart_bit_cnt  <= (others => '0');
+            uart_busy     <= '0';
+        elsif rising_edge(clk) then
+            if uart_busy = '0' then
+                -- ETAT IDLE : ligne haute, attente de chargement
+                uart_tx_s <= '1';
+                if uart_load = '1' then
+                    -- Chargement : stop(1) & données(8) & start(0)
+                    -- bit 0 = start = '0' (émis en premier)
+                    -- bit 9 = stop  = '1' (émis en dernier)
+                    uart_shift    <= '1' & uart_din & '0';
+                    uart_baud_cnt <= (others => '0');
+                    uart_bit_cnt  <= (others => '0');
+                    uart_busy     <= '1';
+                end if;
+            else
+                -- ETAT ACTIF : sortie du bit courant (LSB du registre)
+                uart_tx_s <= uart_shift(0);
+                if uart_baud_cnt = to_unsigned(BAUD_DIV - 1, BAUD_WIDTH) then
+                    uart_baud_cnt <= (others => '0');
+                    -- Décalage droite, remplissage '1' (niveau repos)
+                    uart_shift <= '1' & uart_shift(9 downto 1);
+                    if uart_bit_cnt = 9 then
+                        -- Stop bit émis : retour IDLE
+                        uart_busy <= '0';
+                    else
+                        uart_bit_cnt <= uart_bit_cnt + 1;
+                    end if;
+                else
+                    uart_baud_cnt <= uart_baud_cnt + 1;
+                end if;
+            end if;
+        end if;
+    end process;
+
+    uart_tx <= uart_tx_s;
+
+    -- =========================================================
+    -- 11. SEQUENCEUR DE PAQUET UART  (AJOUT)
+    --
+    -- Toutes les 500 ms (50 × tick_pulse de 10 ms), latch de
+    -- speed_reg puis émission du paquet 4 octets :
+    --   [0xAA]  octet de synchronisation
+    --   [H]     octet de poids fort de speed_reg (signé 16 bits)
+    --   [L]     octet de poids faible
+    --   [0x55]  octet de fin / vérification
+    --
+    -- L'Arduino valide la trame uniquement si 0xAA...0x55 ✓
+    -- =========================================================
+    process(clk, reset_n)
+    begin
+        if reset_n = '0' then
+            pkt_state    <= PKT_IDLE;
+            pkt_tick_cnt <= (others => '0');
+            uart_load    <= '0';
+            uart_din     <= (others => '0');
+            speed_snap   <= (others => '0');
+        elsif rising_edge(clk) then
+            uart_load <= '0';  -- impulsion d'1 cycle par défaut
+
+            case pkt_state is
+
+                -- -----------------------------------------------
+                -- ATTENTE : comptage des tick_pulses
+                -- -----------------------------------------------
+                when PKT_IDLE =>
+                    if tick_pulse = '1' then
+                        if to_integer(pkt_tick_cnt) = TX_PERIOD - 1 then
+                            pkt_tick_cnt <= (others => '0');
+                            -- Latch de la vitesse courante
+                            speed_snap   <= speed_reg;
+                            -- Chargement immédiat de 0xAA
+                            uart_din     <= x"AA";
+                            uart_load    <= '1';
+                            pkt_state    <= PKT_B0;
+                        else
+                            pkt_tick_cnt <= pkt_tick_cnt + 1;
+                        end if;
+                    end if;
+
+                -- -----------------------------------------------
+                -- ATTENTE fin émission 0xAA → envoi octet H
+                -- Condition : uart_busy='0' et uart_load='0'
+                --   (uart_load='0' garantit que l'émetteur a eu
+                --    le temps de démarrer avant qu'on reteste)
+                -- -----------------------------------------------
+                when PKT_B0 =>
+                    if uart_busy = '0' and uart_load = '0' then
+                        uart_din  <= std_logic_vector(speed_snap(15 downto 8));
+                        uart_load <= '1';
+                        pkt_state <= PKT_B1;
+                    end if;
+
+                -- -----------------------------------------------
+                -- ATTENTE fin émission H → envoi octet L
+                -- -----------------------------------------------
+                when PKT_B1 =>
+                    if uart_busy = '0' and uart_load = '0' then
+                        uart_din  <= std_logic_vector(speed_snap(7 downto 0));
+                        uart_load <= '1';
+                        pkt_state <= PKT_B2;
+                    end if;
+
+                -- -----------------------------------------------
+                -- ATTENTE fin émission L → envoi 0x55
+                -- -----------------------------------------------
+                when PKT_B2 =>
+                    if uart_busy = '0' and uart_load = '0' then
+                        uart_din  <= x"55";
+                        uart_load <= '1';
+                        pkt_state <= PKT_B3;
+                    end if;
+
+                -- -----------------------------------------------
+                -- ATTENTE fin émission 0x55 → retour IDLE
+                -- -----------------------------------------------
+                when PKT_B3 =>
+                    if uart_busy = '0' and uart_load = '0' then
+                        pkt_state <= PKT_IDLE;
+                    end if;
+
+            end case;
+        end if;
+    end process;
+
+end rtl;
